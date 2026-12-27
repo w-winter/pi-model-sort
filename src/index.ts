@@ -4,11 +4,13 @@
 
 /** Default config file name (placed in ~/.pi/agent/extensions/). */
 export const CONFIG_FILENAME = "pi-model-sort.json";
+export const ASTRA = "openai-codex/gpt-6.3-astra";
 
 /** Thinking levels supported by pi. Mirrors ThinkingLevel from pi-agent-core. */
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingPreference = ThinkingLevel | "persistent";
 
-export type ThinkingUpdate = readonly [key: string, level: ThinkingLevel];
+export type ThinkingUpdate = readonly [key: string, level: ThinkingPreference];
 
 /** All valid thinking levels, ascending. */
 export const THINKING_LEVELS: readonly ThinkingLevel[] = [
@@ -30,7 +32,7 @@ export interface ModelSortConfig {
   /** Map of "provider/modelId" → last-used Unix timestamp (ms). */
   lastUsed: Record<string, number>;
   /** Map of "provider/modelId" → last-used thinking level. */
-  thinking: Record<string, ThinkingLevel>;
+  thinking: Partial<Record<string, ThinkingPreference>>;
 }
 
 /**
@@ -51,7 +53,7 @@ export function parseConfig(raw: unknown): ModelSortConfig {
   }
   if (typeof obj.thinking === "object" && obj.thinking !== null) {
     for (const [key, value] of Object.entries(obj.thinking)) {
-      if (isThinkingLevel(value)) {
+      if (isThinkingLevel(value) || (key === ASTRA && value === "persistent")) {
         config.thinking[key] = value;
       }
     }
@@ -126,15 +128,12 @@ export function sortByLastUsed<T extends { provider: string; id: string }>(
  */
 export interface ThinkingTrackerState {
   /** Persisted map of "provider/modelId" → last-used thinking level. */
-  thinking: Record<string, ThinkingLevel>;
+  thinking: ModelSortConfig["thinking"];
   /** Key of the model last accounted for (session start or last model_select). */
   activeKey: string | null;
   /** Whether a switch-time re-clamp fired since the last model_select. */
   sawSwitchClamp: boolean;
-  /**
-   * Whether the active model's level is Pi's startup choice for a model the
-   * user never ran (it is being replaced by the MRU). Not recorded on switch.
-   */
+  /** Skip saving a startup or template level on switch until the user picks a level. */
   inheritedLevel: boolean;
 }
 
@@ -164,7 +163,9 @@ export function recordThinkingSelect(
 ): boolean {
   if (currentKey !== null && state.activeKey !== null && currentKey !== state.activeKey) {
     state.sawSwitchClamp = true;
-    return state.inheritedLevel ? false : recordLevel(state, state.activeKey, previousLevel, onRecord);
+    // Pi reports the underlying fixed effort even when Astra is in Persistent mode.
+    if (state.inheritedLevel || state.activeKey === ASTRA) return false;
+    return recordLevel(state, state.activeKey, previousLevel, onRecord);
   }
   const key = currentKey ?? state.activeKey;
   if (key === null) return false;
@@ -175,9 +176,8 @@ export function recordThinkingSelect(
 /**
  * Account for a model_select event and decide which level to restore, if any.
  * currentLevel is the session's thinking level after pi's switch-time clamp.
- * Sets activeKey to newKey — callers must apply the returned level afterwards
- * (via pi.setThinkingLevel) so the emitted thinking_level_select attributes
- * the effective, possibly further-clamped level to the new model.
+ * Sets activeKey before the caller applies the preference so Pi attributes
+ * the effective level to the new model.
  * At interactive startup, where Pi emits no model_select for its initial
  * model, call it with previousKey null to restore that model's level.
  */
@@ -187,12 +187,12 @@ export function handleModelSelect(
   previousKey: string | null,
   currentLevel: ThinkingLevel,
   beforeRestore?: (outgoing: ThinkingUpdate | undefined) => void,
-): ThinkingLevel | null {
+): ThinkingPreference | null {
   // No re-clamp during the switch means the level carried over unchanged, so
   // currentLevel is also the previous model's final level. When a re-clamp did
   // fire, recordThinkingSelect already stored the previous model's level.
   let outgoing: ThinkingUpdate | undefined;
-  if (previousKey !== null && !state.sawSwitchClamp && !state.inheritedLevel) {
+  if (previousKey !== null && previousKey !== ASTRA && !state.sawSwitchClamp && !state.inheritedLevel) {
     recordLevel(state, previousKey, currentLevel);
     outgoing = [previousKey, currentLevel];
   }

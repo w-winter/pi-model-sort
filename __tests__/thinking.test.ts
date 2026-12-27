@@ -27,6 +27,12 @@ describe("isThinkingLevel", () => {
 });
 
 describe("parseConfig", () => {
+  it("only restores Persistent for Codex Astra", () => {
+    const astra = "openai-codex/gpt-6.3-astra";
+    const config = parseConfig({ thinking: { [astra]: "persistent", [CLAUDE]: "persistent" } });
+    expect(config.thinking).toEqual({ [astra]: "persistent" });
+  });
+
   it("parses lastUsed and thinking maps", () => {
     const config = parseConfig({
       lastUsed: { [CLAUDE]: 1717000000000 },

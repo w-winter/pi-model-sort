@@ -89,7 +89,8 @@ Pi applies its own level first; a remembered level for that model then replaces 
 
 | Situation | Effective thinking level |
 |-----------|--------------------------|
-| `--thinking`, `--model` (including `<pattern>:<level>`), `--provider` or `--models` at startup | Pi's, from the flags or settings (no startup restore) |
+| `--thinking`, `--model <pattern>:<level>` or `--models` at startup | Pi's, from the flags or settings (no startup restore) |
+| `--model` without a level, or `--provider`, at startup | Remembered level for `openai-codex/gpt-6.3-astra`; Pi's for other models (no startup restore) |
 | Resumed, continued, forked or reloaded session | The level saved in that session |
 | Unspecified interactive startup or `/new` | Remembered level, else Pi's startup level |
 | `/model` or `Ctrl+P` switch | Remembered level, else Pi's switch level |
@@ -100,9 +101,13 @@ A remembered level wins over `defaultThinkingLevel`, a matching `modelThinkingLe
 | Setting | Stored in | Written by |
 |---------|-----------|------------|
 | `defaultThinkingLevel`, `modelThinkingLevels` | Pi's `settings.json` (`~/.pi/agent/` or project `.pi/`) | You, `/thinking` + `Ctrl+S`, `/settings` |
-| `thinking["provider/model"]` | `~/.pi/agent/extensions/pi-model-sort.json` | This extension, whenever a model's level changes or you leave a model |
+| `thinking["provider/model"]` | `~/.pi/agent/extensions/pi-model-sort.json` | This extension saves your last choice for each model. It skips changes that a template marks as temporary. |
 
 Changing the active model's level in `/settings` also updates its remembered level. To fall back to Pi's settings for a model, delete its entry from `thinking` and `/reload`; the entry is learned again from the level you leave that model on.
+
+#### Persistent mode on Codex Astra
+
+If you use [Persistent mode](https://github.com/IgorWarzocha/howaboua-agent-stuff/tree/main/pi/extensions/codex-provider#persistent-mode) on `openai-codex/gpt-6.3-astra` with [Pi Codex Provider](https://github.com/IgorWarzocha/howaboua-agent-stuff/tree/main/pi/extensions/codex-provider) and [Pi Codex Conversion](https://github.com/IgorWarzocha/howaboua-agent-stuff/tree/main/pi/extensions/codex-conversion), the extension saves `persistent` as Astra's level and restores it like any other level. Switching from Astra to another model turns the mode off. While a turn is running, the extension blocks model switches that would turn the mode on or off.
 
 ## Install
 

@@ -7,6 +7,19 @@ const SELECTION_FLAGS = new Set([
   "--session", "--resume", "-r", "--continue", "-c", "--fork",
 ]);
 
+export function shouldRestoreAstra(reason: string, argv: readonly string[]): boolean {
+  if (reason !== "startup" && reason !== "new") return false;
+  for (const [index, arg] of argv.entries()) {
+    if (arg === "--") break;
+    const [flag] = arg.split("=", 1);
+    if (flag === "--model") {
+      const model = arg === flag ? argv.at(index + 1) : arg;
+      if (model?.includes(":")) return false;
+    } else if (flag !== "--provider" && SELECTION_FLAGS.has(flag)) return false;
+  }
+  return true;
+}
+
 export const shouldSelectMru = (
   mode: string | undefined,
   reason: string,

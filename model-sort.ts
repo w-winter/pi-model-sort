@@ -27,18 +27,20 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AgentSession, ModelRegistry, ModelSelectorComponent, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { readConfig, updateConfig, type ConfigDelta } from "./src/config-store.js";
 import { join } from "node:path";
+import { registerAstraThinking } from "./src/astra.js";
 import {
+  ASTRA,
   buildModelKey,
   CONFIG_FILENAME,
   createThinkingTracker,
   handleModelSelect,
-  type ThinkingLevel,
+  type ThinkingPreference,
   parseModelKey,
   recordThinkingSelect,
   sortByLastUsed,
 } from "./src/index.js";
 
-import { isInteractiveModelSession, shouldSelectMru } from "./src/session-policy.js";
+import { isInteractiveModelSession, shouldRestoreAstra, shouldSelectMru } from "./src/session-policy.js";
 import { installMethodPatch } from "./src/method-patch.js";
 
 const CONFIG_PATH = join(getAgentDir(), "extensions", CONFIG_FILENAME);
@@ -334,10 +336,14 @@ function findMruModel(
 export default function (pi: ExtensionAPI) {
   let lastUsed: Record<string, number> = {};
   const tracker = createThinkingTracker();
-  const unwrittenThinking = new Map<string, ThinkingLevel>();
+  const unwrittenThinking = new Map<string, ThinkingPreference>();
   let patchedRegistry: PatchedRegistry | undefined;
+  let astra: ReturnType<typeof registerAstraThinking> | undefined;
+  let restoreOnStart = false;
+  let removeSwitchGuard: (() => void) | undefined;
 
   function persist(delta: ConfigDelta): void {
+    if (!patchedRegistry) return;
     if (delta.lastUsed) {
       const [key, timestamp] = delta.lastUsed;
       lastUsed[key] = Math.max(lastUsed[key] ?? timestamp, timestamp);
@@ -357,11 +363,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (event, ctx) => {
-    if (!isInteractiveModelSession(ctx.mode, process.env.PI_FABRIC_PARENT_RUN)) return;
+    tracker.activeKey = ctx.model ? buildModelKey(ctx.model.provider, ctx.model.id) : null;
+    if (!isInteractiveModelSession(ctx.mode, process.env.PI_FABRIC_PARENT_RUN) || process.env.PI_SUBAGENT_SESSION) return;
+    restoreOnStart = shouldRestoreAstra(event.reason, process.argv.slice(2));
     const config = readConfig(CONFIG_PATH);
     lastUsed = config.lastUsed;
     tracker.thinking = { ...config.thinking, ...Object.fromEntries(unwrittenThinking) };
-    tracker.activeKey = ctx.model ? buildModelKey(ctx.model.provider, ctx.model.id) : null;
     tracker.sawSwitchClamp = false;
     tracker.inheritedLevel = false;
 
@@ -393,17 +400,49 @@ export default function (pi: ExtensionAPI) {
     // no model_select for it, so restore the startup model's level here.
     if (!ctx.model) return;
     const restoreLevel = handleModelSelect(tracker, buildModelKey(ctx.model.provider, ctx.model.id), null, pi.getThinkingLevel());
-    if (restoreLevel !== null) {
+    if (restoreLevel !== null && restoreLevel !== "persistent") {
       pi.setThinkingLevel(restoreLevel);
     }
   });
 
-  // Record thinking levels per model. Pi emits this only when the effective
-  // level changes — for manual changes (Ctrl+T, /thinking) and for the
-  // re-clamp inside setModel/cycle, which runs before model_select fires.
+  // Codex registers /persistent during session_start, possibly after our own handler.
+  pi.on("resources_discover", (_event, ctx) => {
+    astra = registerAstraThinking(pi, ctx, preference => {
+      tracker.thinking[ASTRA] = preference;
+      persist({ thinking: [ASTRA, preference] });
+    });
+    // The model picker and cycling share this step. Pi emits model_select too late to cancel.
+    if (ctx.mode === "tui" && astra.hasCommand) {
+      removeSwitchGuard = installMethodPatch(AgentSession.prototype, "_getThinkingLevelForModelSwitch",
+        function (this: AgentSession, original, target: NonNullable<typeof ctx.model>, ...args: unknown[]) {
+          if (this.sessionManager === ctx.sessionManager && !ctx.isIdle()) {
+            const fromAstra = tracker.activeKey === ASTRA;
+            const toAstra = buildModelKey(target.provider, target.id) === ASTRA;
+            if (fromAstra !== toAstra && (fromAstra ? astra?.active : tracker.thinking[ASTRA] === "persistent")) {
+              throw new Error("Stop the current turn before switching models in or out of Persistent mode.");
+            }
+          }
+          return original.call(this, target, ...args);
+        });
+    }
+    if (!patchedRegistry && tracker.activeKey === ASTRA && astra.active) tracker.thinking[ASTRA] = "persistent";
+    if (restoreOnStart && tracker.activeKey === ASTRA) {
+      const preference = tracker.thinking[ASTRA];
+      if (preference === "persistent") astra.restore(true);
+      else if (preference && preference !== pi.getThinkingLevel()) pi.setThinkingLevel(preference);
+    }
+  });
+
   pi.on("thinking_level_select", (event, ctx) => {
-    if (!isInteractiveModelSession(ctx.mode, process.env.PI_FABRIC_PARENT_RUN)) return;
+    if (astra?.temporary) {
+      tracker.inheritedLevel = true;
+      return;
+    }
     const currentKey = ctx.model ? buildModelKey(ctx.model.provider, ctx.model.id) : null;
+    if (currentKey === ASTRA && tracker.activeKey === ASTRA && astra?.active) {
+      if (!ctx.isIdle()) return;
+      astra.restore(false);
+    }
     recordThinkingSelect(tracker, currentKey, event.level, event.previousLevel, thinking => persist({ thinking }));
   });
 
@@ -413,13 +452,13 @@ export default function (pi: ExtensionAPI) {
   // selected model most-recent, re-sorts it to position 0, then
   // (currentIndex + 1) % len always hits position 1 — toggling forever
   // between the top 2. Thinking restore still applies to cycle selections.
-  pi.on("model_select", async (event, ctx) => {
-    if (!isInteractiveModelSession(ctx.mode, process.env.PI_FABRIC_PARENT_RUN)) return;
+  pi.on("model_select", async (event) => {
     const newKey = buildModelKey(event.model.provider, event.model.id);
     const usage = event.source !== "cycle" ? [newKey, Date.now()] as const : undefined;
     const previousKey = event.previousModel
       ? buildModelKey(event.previousModel.provider, event.previousModel.id)
       : null;
+    if (previousKey === ASTRA && newKey !== ASTRA && astra?.active) astra.restore(false);
     const restoreLevel = handleModelSelect(tracker, newKey, previousKey, pi.getThinkingLevel(), thinking => {
       persist({ lastUsed: usage, thinking });
     });
@@ -427,13 +466,17 @@ export default function (pi: ExtensionAPI) {
     // Restore the model's remembered thinking level. setThinkingLevel clamps
     // to the model's capabilities; if clamping changes the level, the
     // resulting thinking_level_select records the effective level instead.
-    if (restoreLevel !== null) {
+    if (restoreLevel === "persistent") {
+      astra?.restore(true);
+    } else if (patchedRegistry && restoreLevel !== null) {
       pi.setThinkingLevel(restoreLevel);
     }
   });
 
   // Cleanup on shutdown / reload
   pi.on("session_shutdown", () => {
+    removeSwitchGuard?.();
+    astra?.dispose();
     if (!patchedRegistry) return;
     unpatchRegistry(patchedRegistry);
     patchedRegistry = undefined;
